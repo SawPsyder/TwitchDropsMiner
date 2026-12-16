@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections import OrderedDict, abc, deque
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -313,6 +314,11 @@ class Twitch:
     async def _wait_out_twitch_outage(self, exc: TwitchUnavailableError) -> None:
         """Log, show status, and sleep with backoff until Twitch answers or we exit."""
         delay = next(self._twitch_outage_backoff)
+        # The last 429 can name how long to wait. Honour it when it is longer
+        # than this loop's own backoff, and never past the 10-minute cap.
+        hint = exc.retry_after
+        if hint is not None and math.isfinite(hint) and hint >= 1:
+            delay = min(float(TWITCH_OUTAGE_BACKOFF_MAX), max(delay, hint))
         seconds = max(1, round(delay))
         message = _twitch_unavailable_message(seconds)
         logger.warning("%s (%s)", message, exc)

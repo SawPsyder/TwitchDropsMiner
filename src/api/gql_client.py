@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections import abc
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from itertools import chain
 from typing import TYPE_CHECKING, overload
 
@@ -82,9 +85,16 @@ _AUTH_MARKERS = (
 class _RetryableGQL(Exception):
     """Internal signal: this attempt failed transiently and may be retried."""
 
-    def __init__(self, reason: str, *, persisted: bool = False):
+    def __init__(
+        self,
+        reason: str,
+        *,
+        persisted: bool = False,
+        retry_after: float | None = None,
+    ):
         super().__init__(reason)
         self.persisted = persisted
+        self.retry_after = retry_after
 
 
 def _message_text(message: object) -> str:
@@ -105,6 +115,74 @@ def _is_transient_failure(message: object) -> bool:
 
 def _http_status_is_transient(status: int) -> bool:
     return status == 408 or status == 429 or status >= 500
+
+
+def _with_operation(operation: str, reason: str) -> str:
+    """Prefix a failure with the operation once.
+
+    Response bodies sometimes already name the operation, and the request does
+    too. Keep a single ``Inventory: service error`` instead of repeating it.
+    """
+    prefix = f"{operation}: "
+    if reason.startswith(prefix):
+        return reason
+    return f"{prefix}{reason}"
+
+
+def _transport_reason(exc: BaseException) -> str:
+    """Human reason for a transport failure. Bare TimeoutError has an empty message."""
+    if isinstance(exc, TimeoutError):
+        return "request timed out"
+    detail = str(exc).strip()
+    name = exc.__class__.__name__
+    if not detail or detail == name:
+        return name
+    return f"{name}: {detail}"
+
+
+def _parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
+    """Seconds to wait from a Retry-After header, capped at the per-request maximum.
+
+    Accepts delay-seconds or an HTTP-date. Missing, unparseable, non-finite,
+    sub-second, negative, or already-past values return None so the caller
+    keeps its exponential backoff. ``asyncio.sleep(0)`` and ``sleep(nan)``
+    would otherwise either spin or raise.
+    """
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(seconds) or seconds < 1:
+            return None
+        return min(seconds, float(GQL_TRANSIENT_BACKOFF_MAX))
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    current = now if now is not None else datetime.now(UTC)
+    delay = (when - current).total_seconds()
+    # Same floor as delay-seconds: under 1s is not a useful wait.
+    if not math.isfinite(delay) or delay < 1:
+        return None
+    return min(delay, float(GQL_TRANSIENT_BACKOFF_MAX))
+
+
+def _retry_after_header(response: aiohttp.ClientResponse) -> float | None:
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    return _parse_retry_after(str(raw))
 
 
 def _operation_label(ops: GQLRequest | abc.Sequence[GQLRequest]) -> str:
@@ -212,6 +290,8 @@ class GQLClient:
         persisted_retried = False
         operation = _operation_label(ops)
         last_reason = "transient GQL error"
+        # Only the attempt that exhausts the budget can carry a Retry-After out.
+        last_retry_after: float | None = None
         transient_attempts = 0
 
         while transient_attempts < GQL_TRANSIENT_ATTEMPTS:
@@ -230,9 +310,14 @@ class GQLClient:
 
                 transient_attempts += 1
                 last_reason = str(exc)
+                last_retry_after = exc.retry_after
                 if transient_attempts >= GQL_TRANSIENT_ATTEMPTS:
                     break
-                delay = next(backoff)
+                # 429 uses Retry-After when Twitch sent one; every other attempt
+                # keeps the exponential delay.
+                delay = (
+                    exc.retry_after if exc.retry_after is not None else next(backoff)
+                )
                 logger.warning(
                     "Transient GQL error (%s) on %s; retrying in %.0fs (attempt %d/%d)",
                     last_reason,
@@ -242,13 +327,18 @@ class GQLClient:
                     GQL_TRANSIENT_ATTEMPTS,
                 )
                 await asyncio.sleep(delay)
+            except aiohttp.ClientConnectorCertificateError:
+                # SSL failures are not a Twitch outage. HTTPClient raises them
+                # immediately; keep that here too (the class is a ClientConnectionError).
+                raise
             except (
                 TimeoutError,
                 aiohttp.ClientConnectionError,
                 aiohttp.ClientPayloadError,
             ) as exc:
                 transient_attempts += 1
-                last_reason = f"{exc.__class__.__name__}: {exc}"
+                last_reason = _transport_reason(exc)
+                last_retry_after = None
                 if transient_attempts >= GQL_TRANSIENT_ATTEMPTS:
                     break
                 delay = next(backoff)
@@ -263,7 +353,10 @@ class GQLClient:
                 )
                 await asyncio.sleep(delay)
 
-        raise TwitchUnavailableError(f"{operation}: {last_reason}")
+        raise TwitchUnavailableError(
+            _with_operation(operation, last_reason),
+            retry_after=last_retry_after,
+        )
 
     async def _request_once(
         self,
@@ -294,6 +387,8 @@ class GQLClient:
         if status == 401:
             detail = await self._response_detail(response)
             raise GQLException(detail or "HTTP 401")
+        if status == 429:
+            raise _RetryableGQL("HTTP 429", retry_after=_retry_after_header(response))
         if _http_status_is_transient(status):
             raise _RetryableGQL(f"HTTP {status}")
 
@@ -332,17 +427,26 @@ class GQLClient:
         persisted_retried: bool,
     ) -> None:
         items = payload if isinstance(payload, list) else [payload]
+        # Auth and other fatal errors win over a transient sibling in the same batch,
+        # so a bad token is never retried as downtime.
+        fatal_item: JsonType | None = None
+        retry_item: JsonType | None = None
         persisted = False
         for item in items:
             if not isinstance(item, dict):
+                fatal_item = fatal_item if fatal_item is not None else {"errors": [str(item)]}
                 continue
             action = self._item_action(item, persisted_retried=persisted_retried)
-            if action == "fatal":
-                raise GQLException(self._fatal_message(item))
-            if action == "retry":
-                raise _RetryableGQL(self._retry_reason(item))
-            if action == "persisted":
+            if action == "fatal" and fatal_item is None:
+                fatal_item = item
+            elif action == "retry" and retry_item is None:
+                retry_item = item
+            elif action == "persisted":
                 persisted = True
+        if fatal_item is not None:
+            raise GQLException(self._fatal_message(fatal_item))
+        if retry_item is not None:
+            raise _RetryableGQL(self._retry_reason(retry_item))
         if persisted:
             raise _RetryableGQL("PersistedQueryNotFound", persisted=True)
 
@@ -357,10 +461,8 @@ class GQLClient:
 
     @staticmethod
     def _retry_reason(item: JsonType) -> str:
-        operation = ""
-        extensions = item.get("extensions")
-        if isinstance(extensions, dict) and extensions.get("operationName"):
-            operation = str(extensions["operationName"])
+        # Operation name is added once when the error is raised. Putting it here
+        # as well logged "Inventory: Inventory: service error".
         messages: list[str] = []
         errors = item.get("errors")
         if isinstance(errors, list):
@@ -369,8 +471,7 @@ class GQLClient:
                     messages.append(str(error_dict["message"]))
         elif "error" in item:
             messages.append(f"{item.get('error')}: {item.get('message', '')}")
-        reason = "; ".join(messages) if messages else "transient GQL error"
-        return f"{operation}: {reason}" if operation else reason
+        return "; ".join(messages) if messages else "transient GQL error"
 
     def _item_action(self, item: JsonType, *, persisted_retried: bool) -> str:
         """Classify one GQL result as ``ok``, ``retry``, ``persisted``, or ``fatal``."""

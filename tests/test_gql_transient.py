@@ -9,17 +9,21 @@ from __future__ import annotations
 import sys
 import unittest
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 
-from src.api.gql_client import GQL_TRANSIENT_ATTEMPTS, GQLClient
+from src.api.gql_client import GQL_TRANSIENT_ATTEMPTS, GQLClient, _parse_retry_after
 from src.api.http_client import HTTPClient
 from src.config import State
 from src.config.client_info import ClientType
 from src.core.client import Twitch, _twitch_unavailable_message
 from src.exceptions import GQLException, TwitchUnavailableError
+from src.models.channel import Channel
+from src.services.message_handlers import MessageHandlerService
 from src.utils import ExponentialBackoff
 
 
@@ -47,8 +51,14 @@ class _ScriptedHttp:
         step = self.steps.pop(0)
         if isinstance(step, Exception):
             raise step
-        status, payload = step
-        response = SimpleNamespace(status=status, json=AsyncMock(return_value=payload))
+        headers: dict[str, str] = {}
+        if len(step) == 3:
+            status, payload, headers = step
+        else:
+            status, payload = step
+        response = SimpleNamespace(
+            status=status, headers=headers, json=AsyncMock(return_value=payload)
+        )
         context = MagicMock()
         context.__aenter__ = AsyncMock(return_value=response)
         context.__aexit__ = AsyncMock(return_value=None)
@@ -253,6 +263,205 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), GQL_TRANSIENT_ATTEMPTS)
         auth.invalidate.assert_not_called()
 
+    async def test_service_error_message_prefixes_the_operation_once(self):
+        auth = _auth_double()
+        http = _ScriptedHttp(
+            [(200, _gql_error("service error", "Inventory"))] * GQL_TRANSIENT_ATTEMPTS
+        )
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Inventory"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(str(caught.exception), "Inventory: service error")
+
+    async def test_timeout_reason_names_the_operation(self):
+        auth = _auth_double()
+        http = _ScriptedHttp([TimeoutError()] * GQL_TRANSIENT_ATTEMPTS)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "ViewerDropsDashboard"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(str(caught.exception), "ViewerDropsDashboard: request timed out")
+        self.assertNotIn("TimeoutError", str(caught.exception))
+
+    async def _raise_on_429(self, steps: list) -> tuple[list[float], BaseException]:
+        self._sleeps.clear()
+        auth = _auth_double()
+        http = _ScriptedHttp(steps)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Campaigns"})
+            finally:
+                await _close_limiter(client)
+        return list(self._sleeps), caught.exception
+
+    async def test_retry_after_seconds_are_capped_at_the_request_maximum(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "120"})
+        sleeps, exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [60.0, 60.0, 60.0, 60.0])
+        self.assertIn("HTTP 429", str(exc))
+
+    async def test_retry_after_seconds_replace_the_backoff(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "9"})
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [9.0, 9.0, 9.0, 9.0])
+
+    async def test_retry_after_http_date_is_capped(self):
+        when = datetime.now(UTC) + timedelta(seconds=90)
+        step = (
+            429,
+            {"error": "Too Many Requests"},
+            {"Retry-After": format_datetime(when, usegmt=True)},
+        )
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(len(sleeps), 4)
+        for delay in sleeps:
+            self.assertGreater(delay, 59)
+            self.assertLessEqual(delay, 60)
+
+    def test_retry_after_http_date_under_one_second_is_rejected(self):
+        when = datetime(2026, 12, 16, 20, 0, 1, tzinfo=UTC)
+        header = format_datetime(when, usegmt=True)
+        self.assertIsNone(
+            _parse_retry_after(header, now=when - timedelta(milliseconds=300))
+        )
+        self.assertEqual(_parse_retry_after(header, now=when - timedelta(seconds=2)), 2.0)
+
+    async def test_retry_after_http_date_sleeps_until_that_time(self):
+        when = datetime.now(UTC) + timedelta(seconds=25)
+        http = _ScriptedHttp(
+            [
+                (
+                    429,
+                    {"error": "Too Many Requests"},
+                    {"Retry-After": format_datetime(when, usegmt=True)},
+                ),
+                (200, _ok_payload()),
+            ]
+        )
+        await self._run(http, _auth_double())
+        self.assertEqual(len(self._sleeps), 1)
+        self.assertGreater(self._sleeps[0], 20)
+        self.assertLessEqual(self._sleeps[0], 60)
+
+    async def test_missing_or_invalid_retry_after_uses_backoff(self):
+        for headers in ({}, {"Retry-After": "soon"}, {"Retry-After": "-5"}):
+            with self.subTest(headers=headers):
+                http = _ScriptedHttp(
+                    [
+                        (429, {"error": "Too Many Requests"}, headers),
+                        (200, _ok_payload()),
+                    ]
+                )
+                self._sleeps.clear()
+                await self._run(http, _auth_double())
+                self.assertEqual(len(self._sleeps), 1)
+                self.assertGreaterEqual(self._sleeps[0], 0.8)
+                self.assertLessEqual(self._sleeps[0], 1.2)
+
+    async def test_subsecond_or_non_finite_retry_after_uses_backoff(self):
+        for headers in (
+            {"Retry-After": "0"},
+            {"Retry-After": "-1"},
+            {"Retry-After": "0.5"},
+            {"Retry-After": "nan"},
+            {"Retry-After": "inf"},
+            {"Retry-After": "-inf"},
+        ):
+            with self.subTest(headers=headers):
+                http = _ScriptedHttp(
+                    [
+                        (429, {"error": "Too Many Requests"}, headers),
+                        (200, _ok_payload()),
+                    ]
+                )
+                self._sleeps.clear()
+                await self._run(http, _auth_double())
+                self.assertEqual(len(self._sleeps), 1)
+                self.assertGreaterEqual(self._sleeps[0], 0.8)
+                self.assertLessEqual(self._sleeps[0], 1.2)
+
+    async def test_last_429_retry_after_extends_the_outer_wait(self):
+        auth = _auth_double()
+        steps: list = [(503, {"error": "unavailable"})] * (GQL_TRANSIENT_ATTEMPTS - 1)
+        steps.append((429, {"error": "Too Many Requests"}, {"Retry-After": "3"}))
+        http = _ScriptedHttp(steps)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Inventory"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(caught.exception.retry_after, 3.0)
+        self.assertEqual(len(http.calls), GQL_TRANSIENT_ATTEMPTS)
+
+        loop = _loop_client()
+        outer_sleeps: list[float] = []
+
+        async def _record(delay: float) -> None:
+            outer_sleeps.append(delay)
+
+        with patch("src.core.client.asyncio.sleep", side_effect=_record):
+            await loop._wait_out_twitch_outage(caught.exception)
+        self.assertEqual(len(outer_sleeps), 1)
+        self.assertGreaterEqual(outer_sleeps[0], 3)
+
+    async def test_retry_after_of_one_second_is_honoured(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "1"})
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0, 1.0])
+
+    async def test_ssl_errors_are_not_retried_as_an_outage(self):
+        class _CertificateError(aiohttp.ClientConnectorCertificateError):
+            def __init__(self) -> None:
+                Exception.__init__(self, "certificate verify failed")
+
+        auth = _auth_double()
+        http = _ScriptedHttp([_CertificateError()])
+        client = _gql_client(http, auth)
+        with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+            try:
+                await client.request({"operationName": "Campaigns"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(self._sleeps, [])
+        auth.invalidate.assert_not_called()
+
+    async def test_auth_error_in_a_batch_wins_over_a_transient_sibling(self):
+        auth = _auth_double()
+        http = _ScriptedHttp(
+            [
+                (
+                    200,
+                    [
+                        _gql_error("service error", "DropCampaignDetails"),
+                        _gql_error("Unauthorized", "ViewerDropsDashboard"),
+                    ],
+                )
+            ]
+        )
+        client = _gql_client(http, auth)
+        with self.assertRaises(GQLException) as caught:
+            try:
+                await client.request(
+                    [
+                        {"operationName": "DropCampaignDetails"},
+                        {"operationName": "ViewerDropsDashboard"},
+                    ]
+                )
+            finally:
+                await _close_limiter(client)
+        self.assertNotIsInstance(caught.exception, TwitchUnavailableError)
+        self.assertIn("Unauthorized", str(caught.exception))
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(self._sleeps, [])
+
 
 class _FakeResponse:
     def __init__(self, status: int):
@@ -408,6 +617,59 @@ class TestInventoryLoopOutage(unittest.IsolatedAsyncioTestCase):
         client._auth_state.invalidate.assert_not_called()
         client._auth_state.clear.assert_not_called()
         client.gui.status.update.assert_not_called()
+
+
+class TestOutageHandlers(unittest.IsolatedAsyncioTestCase):
+    async def test_online_delay_logs_an_outage_instead_of_escaping(self):
+        channel = SimpleNamespace(name="example", _pending_stream_up=object())
+
+        async def _update_stream() -> bool:
+            raise TwitchUnavailableError("service error")
+
+        channel.update_stream = _update_stream
+        with patch("src.models.channel.asyncio.sleep", new=AsyncMock()):
+            await Channel._online_delay(channel)
+        self.assertIsNone(channel._pending_stream_up)
+
+    async def test_drop_handler_schedules_inventory_fetch_on_outage(self):
+        twitch = SimpleNamespace(change_state=MagicMock())
+        drop = SimpleNamespace(
+            update_claim=MagicMock(),
+            claim=AsyncMock(side_effect=TwitchUnavailableError("service error")),
+            display=MagicMock(),
+            campaign=SimpleNamespace(),
+        )
+        twitch.get_drop = MagicMock(return_value=drop)
+        twitch.watching_channel = SimpleNamespace(get_with_default=MagicMock(return_value=None))
+        handler = MessageHandlerService.__new__(MessageHandlerService)
+        handler._twitch = twitch  # type: ignore[assignment]
+        await handler.process_drops(
+            1,
+            {"type": "drop-claim", "data": {"drop_id": "d1", "drop_instance_id": "c1"}},
+        )
+        twitch.change_state.assert_called_once_with(State.INVENTORY_FETCH)
+
+    async def test_notification_delete_schedules_inventory_fetch_on_outage(self):
+        twitch = SimpleNamespace(
+            change_state=MagicMock(),
+            gql_request=AsyncMock(side_effect=TwitchUnavailableError("service error")),
+        )
+        handler = MessageHandlerService.__new__(MessageHandlerService)
+        handler._twitch = twitch  # type: ignore[assignment]
+        await handler.process_notifications(
+            1,
+            {
+                "type": "create-notification",
+                "data": {
+                    "notification": {
+                        "type": "user_drop_reward_reminder_notification",
+                        "id": "n1",
+                    }
+                },
+            },
+        )
+        twitch.change_state.assert_called_with(State.INVENTORY_FETCH)
+        self.assertGreaterEqual(twitch.change_state.call_count, 1)
 
 
 class TestUnavailableStatusText(unittest.TestCase):
