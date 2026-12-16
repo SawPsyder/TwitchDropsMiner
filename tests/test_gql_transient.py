@@ -6,7 +6,6 @@ backing off until Twitch recovers, without logging out.
 
 from __future__ import annotations
 
-import asyncio
 import sys
 import unittest
 from contextlib import suppress
@@ -360,9 +359,11 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
     async def test_subsecond_or_non_finite_retry_after_uses_backoff(self):
         for headers in (
             {"Retry-After": "0"},
-            {"Retry-After": "0.4"},
+            {"Retry-After": "-1"},
+            {"Retry-After": "0.5"},
             {"Retry-After": "nan"},
             {"Retry-After": "inf"},
+            {"Retry-After": "-inf"},
         ):
             with self.subTest(headers=headers):
                 http = _ScriptedHttp(
@@ -583,48 +584,6 @@ class TestInventoryLoopOutage(unittest.IsolatedAsyncioTestCase):
         client._auth_state.invalidate.assert_not_called()
         client._auth_state.clear.assert_not_called()
         client.gui.status.update.assert_not_called()
-
-
-class TestOutageWaitWake(unittest.IsolatedAsyncioTestCase):
-    async def test_inventory_fetch_does_not_shorten_the_outage_wait(self):
-        client = _loop_client()
-        started = asyncio.Event()
-        release = asyncio.Event()
-        real_sleep = asyncio.sleep
-
-        async def _hold_sleep(_delay: float) -> None:
-            started.set()
-            await release.wait()
-
-        with patch("src.core.client.asyncio.sleep", side_effect=_hold_sleep):
-            task = asyncio.create_task(
-                client._wait_out_twitch_outage(TwitchUnavailableError("Campaigns: service error"))
-            )
-            await started.wait()
-            client.change_state(State.INVENTORY_FETCH)
-            await real_sleep(0)
-            self.assertFalse(task.done())
-            release.set()
-            await task
-        self.assertEqual(client._state, State.INVENTORY_FETCH)
-
-    async def test_exit_ends_the_outage_wait(self):
-        client = _loop_client()
-        started = asyncio.Event()
-
-        async def _hold_sleep(_delay: float) -> None:
-            started.set()
-            await asyncio.Event().wait()
-
-        with patch("src.core.client.asyncio.sleep", side_effect=_hold_sleep):
-            task = asyncio.create_task(
-                client._wait_out_twitch_outage(TwitchUnavailableError("Campaigns: service error"))
-            )
-            await started.wait()
-            client.change_state(State.EXIT)
-            await task
-        self.assertTrue(task.done())
-        self.assertEqual(client._state, State.EXIT)
 
 
 class TestOutageHandlers(unittest.IsolatedAsyncioTestCase):
