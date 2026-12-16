@@ -378,6 +378,31 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(self._sleeps[0], 0.8)
                 self.assertLessEqual(self._sleeps[0], 1.2)
 
+    async def test_last_429_retry_after_extends_the_outer_wait(self):
+        auth = _auth_double()
+        steps: list = [(503, {"error": "unavailable"})] * (GQL_TRANSIENT_ATTEMPTS - 1)
+        steps.append((429, {"error": "Too Many Requests"}, {"Retry-After": "3"}))
+        http = _ScriptedHttp(steps)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Inventory"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(caught.exception.retry_after, 3.0)
+        self.assertEqual(len(http.calls), GQL_TRANSIENT_ATTEMPTS)
+
+        loop = _loop_client()
+        outer_sleeps: list[float] = []
+
+        async def _record(delay: float) -> None:
+            outer_sleeps.append(delay)
+
+        with patch("src.core.client.asyncio.sleep", side_effect=_record):
+            await loop._wait_out_twitch_outage(caught.exception)
+        self.assertEqual(len(outer_sleeps), 1)
+        self.assertGreaterEqual(outer_sleeps[0], 3)
+
     async def test_retry_after_of_one_second_is_honoured(self):
         step = (429, {"error": "Too Many Requests"}, {"Retry-After": "1"})
         sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)

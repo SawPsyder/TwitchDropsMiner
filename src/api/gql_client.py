@@ -289,6 +289,8 @@ class GQLClient:
         persisted_retried = False
         operation = _operation_label(ops)
         last_reason = "transient GQL error"
+        # Only the attempt that exhausts the budget can carry a Retry-After out.
+        last_retry_after: float | None = None
         transient_attempts = 0
 
         while transient_attempts < GQL_TRANSIENT_ATTEMPTS:
@@ -307,6 +309,7 @@ class GQLClient:
 
                 transient_attempts += 1
                 last_reason = str(exc)
+                last_retry_after = exc.retry_after
                 if transient_attempts >= GQL_TRANSIENT_ATTEMPTS:
                     break
                 # 429 uses Retry-After when Twitch sent one; every other attempt
@@ -334,6 +337,7 @@ class GQLClient:
             ) as exc:
                 transient_attempts += 1
                 last_reason = _transport_reason(exc)
+                last_retry_after = None
                 if transient_attempts >= GQL_TRANSIENT_ATTEMPTS:
                     break
                 delay = next(backoff)
@@ -348,7 +352,10 @@ class GQLClient:
                 )
                 await asyncio.sleep(delay)
 
-        raise TwitchUnavailableError(_with_operation(operation, last_reason))
+        raise TwitchUnavailableError(
+            _with_operation(operation, last_reason),
+            retry_after=last_retry_after,
+        )
 
     async def _request_once(
         self,

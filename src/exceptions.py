@@ -105,7 +105,11 @@ class TwitchUnavailableError(GQLException):
     Raised only after the per-request retry budget is exhausted. Callers that drive
     the inventory/campaign loop catch this, back off, and try again. It is not an
     auth failure: cookies and the login session stay as they are.
+
+    ``retry_after`` is set when that final attempt was HTTP 429 with a usable
+    Retry-After (finite, at least one second, capped at the per-request maximum).
     """
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, retry_after: float | None = None):
         super().__init__(message)
+        self.retry_after = retry_after
