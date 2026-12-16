@@ -9,6 +9,8 @@ from __future__ import annotations
 import sys
 import unittest
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -49,8 +51,14 @@ class _ScriptedHttp:
         step = self.steps.pop(0)
         if isinstance(step, Exception):
             raise step
-        status, payload = step
-        response = SimpleNamespace(status=status, json=AsyncMock(return_value=payload))
+        headers: dict[str, str] = {}
+        if len(step) == 3:
+            status, payload, headers = step
+        else:
+            status, payload = step
+        response = SimpleNamespace(
+            status=status, headers=headers, json=AsyncMock(return_value=payload)
+        )
         context = MagicMock()
         context.__aenter__ = AsyncMock(return_value=response)
         context.__aexit__ = AsyncMock(return_value=None)
@@ -254,6 +262,99 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HTTP 429", str(caught.exception))
         self.assertEqual(len(http.calls), GQL_TRANSIENT_ATTEMPTS)
         auth.invalidate.assert_not_called()
+
+    async def test_service_error_message_prefixes_the_operation_once(self):
+        auth = _auth_double()
+        http = _ScriptedHttp(
+            [(200, _gql_error("service error", "Inventory"))] * GQL_TRANSIENT_ATTEMPTS
+        )
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Inventory"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(str(caught.exception), "Inventory: service error")
+
+    async def test_timeout_reason_names_the_operation(self):
+        auth = _auth_double()
+        http = _ScriptedHttp([TimeoutError()] * GQL_TRANSIENT_ATTEMPTS)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "ViewerDropsDashboard"})
+            finally:
+                await _close_limiter(client)
+        self.assertEqual(str(caught.exception), "ViewerDropsDashboard: request timed out")
+        self.assertNotIn("TimeoutError", str(caught.exception))
+
+    async def _raise_on_429(self, steps: list) -> tuple[list[float], BaseException]:
+        self._sleeps.clear()
+        auth = _auth_double()
+        http = _ScriptedHttp(steps)
+        client = _gql_client(http, auth)
+        with self.assertRaises(TwitchUnavailableError) as caught:
+            try:
+                await client.request({"operationName": "Campaigns"})
+            finally:
+                await _close_limiter(client)
+        return list(self._sleeps), caught.exception
+
+    async def test_retry_after_seconds_are_capped_at_the_request_maximum(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "120"})
+        sleeps, exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [60.0, 60.0, 60.0, 60.0])
+        self.assertIn("HTTP 429", str(exc))
+
+    async def test_retry_after_seconds_replace_the_backoff(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "9"})
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [9.0, 9.0, 9.0, 9.0])
+
+    async def test_retry_after_http_date_is_capped(self):
+        when = datetime.now(UTC) + timedelta(seconds=90)
+        step = (
+            429,
+            {"error": "Too Many Requests"},
+            {"Retry-After": format_datetime(when, usegmt=True)},
+        )
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(len(sleeps), 4)
+        for delay in sleeps:
+            self.assertGreater(delay, 59)
+            self.assertLessEqual(delay, 60)
+
+    async def test_retry_after_http_date_sleeps_until_that_time(self):
+        when = datetime.now(UTC) + timedelta(seconds=25)
+        http = _ScriptedHttp(
+            [
+                (
+                    429,
+                    {"error": "Too Many Requests"},
+                    {"Retry-After": format_datetime(when, usegmt=True)},
+                ),
+                (200, _ok_payload()),
+            ]
+        )
+        await self._run(http, _auth_double())
+        self.assertEqual(len(self._sleeps), 1)
+        self.assertGreater(self._sleeps[0], 20)
+        self.assertLessEqual(self._sleeps[0], 60)
+
+    async def test_missing_or_invalid_retry_after_uses_backoff(self):
+        for headers in ({}, {"Retry-After": "soon"}, {"Retry-After": "-5"}):
+            with self.subTest(headers=headers):
+                http = _ScriptedHttp(
+                    [
+                        (429, {"error": "Too Many Requests"}, headers),
+                        (200, _ok_payload()),
+                    ]
+                )
+                self._sleeps.clear()
+                await self._run(http, _auth_double())
+                self.assertEqual(len(self._sleeps), 1)
+                self.assertGreaterEqual(self._sleeps[0], 0.8)
+                self.assertLessEqual(self._sleeps[0], 1.2)
 
     async def test_ssl_errors_are_not_retried_as_an_outage(self):
         class _CertificateError(aiohttp.ClientConnectorCertificateError):
