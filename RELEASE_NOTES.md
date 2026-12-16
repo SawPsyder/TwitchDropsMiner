@@ -1,3 +1,20 @@
+# Release Notes - v1.11.5
+
+A reliability fix: a temporary outage of Twitch's API no longer stops the miner or
+sends its Docker container into a restart loop.
+
+### 🐛 Bug Fixes
+- **Miner keeps running during Twitch API outages**: when Twitch's GQL API is temporarily
+  unavailable ("service error", "service timeout", "service unavailable", HTTP 5xx or 429
+  responses, or timeouts), the miner no longer exits with code 1, which caused Docker
+  containers to restart over and over.
+- **Automatic retries with backoff**: each request is retried with exponential backoff and
+  jitter. If the outage continues, the inventory and campaign loop backs off for up to
+  10 minutes and keeps retrying, showing "Twitch API unavailable, retrying in Xs".
+- **Login kept**: the login session and cookies are kept during an outage, so no new login
+  is needed once Twitch recovers.
+- **Login errors unchanged**: authentication errors behave exactly as before.
+
 # Release Notes - v1.11.4
 
 An urgent fix: drops are being mined again. Since 2026-10-07 Twitch no longer credits the
