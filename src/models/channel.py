@@ -420,7 +420,15 @@ class Channel:
         """
         await asyncio.sleep(ONLINE_DELAY.total_seconds())
         self._pending_stream_up = None  # for 'display' to work properly
-        await self.update_stream()
+        try:
+            await self.update_stream()
+        except TwitchUnavailableError as exc:
+            # This task is not awaited. An outage must not surface as an
+            # unretrieved task exception; the next event or inventory reload
+            # checks the channel again.
+            logger.warning(
+                "Stream check skipped for %s while Twitch is unavailable: %s", self.name, exc
+            )
 
     def check_online(self) -> None:
         """

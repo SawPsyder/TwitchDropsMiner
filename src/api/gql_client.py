@@ -242,6 +242,10 @@ class GQLClient:
                     GQL_TRANSIENT_ATTEMPTS,
                 )
                 await asyncio.sleep(delay)
+            except aiohttp.ClientConnectorCertificateError:
+                # SSL failures are not a Twitch outage. HTTPClient raises them
+                # immediately; keep that here too (the class is a ClientConnectionError).
+                raise
             except (
                 TimeoutError,
                 aiohttp.ClientConnectionError,
@@ -332,17 +336,26 @@ class GQLClient:
         persisted_retried: bool,
     ) -> None:
         items = payload if isinstance(payload, list) else [payload]
+        # Auth and other fatal errors win over a transient sibling in the same batch,
+        # so a bad token is never retried as downtime.
+        fatal_item: JsonType | None = None
+        retry_item: JsonType | None = None
         persisted = False
         for item in items:
             if not isinstance(item, dict):
+                fatal_item = fatal_item if fatal_item is not None else {"errors": [str(item)]}
                 continue
             action = self._item_action(item, persisted_retried=persisted_retried)
-            if action == "fatal":
-                raise GQLException(self._fatal_message(item))
-            if action == "retry":
-                raise _RetryableGQL(self._retry_reason(item))
-            if action == "persisted":
+            if action == "fatal" and fatal_item is None:
+                fatal_item = item
+            elif action == "retry" and retry_item is None:
+                retry_item = item
+            elif action == "persisted":
                 persisted = True
+        if fatal_item is not None:
+            raise GQLException(self._fatal_message(fatal_item))
+        if retry_item is not None:
+            raise _RetryableGQL(self._retry_reason(retry_item))
         if persisted:
             raise _RetryableGQL("PersistedQueryNotFound", persisted=True)
 
