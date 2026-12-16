@@ -96,3 +96,16 @@ class GQLException(RequestException):
 
     def __init__(self, message: str):
         super().__init__(message)
+
+
+class TwitchUnavailableError(GQLException):
+    """
+    Twitch GQL failed with a transient outage (service error, HTTP 5xx/429, timeout).
+
+    Raised only after the per-request retry budget is exhausted. Callers that drive
+    the inventory/campaign loop catch this, back off, and try again. It is not an
+    auth failure: cookies and the login session stay as they are.
+    """
+
+    def __init__(self, message: str):
+        super().__init__(message)

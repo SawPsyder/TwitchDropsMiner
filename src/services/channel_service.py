@@ -13,7 +13,7 @@ from collections import abc
 from typing import TYPE_CHECKING
 
 from src.config import GQL_OPERATIONS, MAX_INT
-from src.exceptions import GQLException, MinerException
+from src.exceptions import GQLException, MinerException, TwitchUnavailableError
 from src.models.channel import Channel
 from src.utils import chunk
 
@@ -119,6 +119,8 @@ class ChannelService:
                     }
                 )
             )
+        except TwitchUnavailableError:
+            raise
         except GQLException as exc:
             raise MinerException(f"Game: {game.slug}") from exc
 

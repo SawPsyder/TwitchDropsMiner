@@ -13,7 +13,7 @@ from yarl import URL
 
 from src.config.constants import CALL, ONLINE_DELAY, GQLOperation, GQLQuery, JsonType, URLType
 from src.config.operations import GQL_OPERATIONS
-from src.exceptions import GQLException, MinerException, RequestException
+from src.exceptions import GQLException, MinerException, RequestException, TwitchUnavailableError
 from src.models.game import Game
 from src.utils.json_utils import isonow, json_minify
 
@@ -375,6 +375,8 @@ class Channel:
     async def get_stream(self) -> Stream | None:
         try:
             response: JsonType = await self._twitch.gql_request(self.stream_gql)
+        except TwitchUnavailableError:
+            raise
         except MinerException as exc:
             raise MinerException(f"Channel: {self._login}") from exc
         channel_data: JsonType | None = response["data"]["user"]
@@ -391,6 +393,8 @@ class Channel:
                 available_drops_campaigns: JsonType = await self._twitch.gql_request(
                     GQL_OPERATIONS["AvailableDrops"].with_variables({"channelID": str(self.id)})
                 )
+            except TwitchUnavailableError:
+                raise
             except MinerException:
                 logger.log(CALL, f"AvailableDrops GQL call failed for channel: {self._login}")
             else:

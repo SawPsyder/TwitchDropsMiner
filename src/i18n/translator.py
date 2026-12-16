@@ -55,6 +55,7 @@ class GUIStatus(TypedDict):
     fetching_inventory: str
     fetching_campaigns: str
     adding_campaigns: str
+    twitch_unavailable: str
 
 
 class GUITabs(TypedDict):

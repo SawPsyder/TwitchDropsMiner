@@ -16,7 +16,7 @@ from dateutil.parser import isoparse
 
 from src.api import GQLClient
 from src.config import GQL_OPERATIONS
-from src.exceptions import ExitRequest
+from src.exceptions import ExitRequest, TwitchUnavailableError
 from src.i18n import _
 from src.models import DropsCampaign
 from src.utils import chunk
@@ -101,8 +101,9 @@ class InventoryService:
         (``benefit.name == badge.title``); requests already send ``Accept-Language: en-US``,
         so both sides are in English.
 
-        Failures are swallowed - badge-ownership detection is a best-effort optimisation and
-        must never break the mining loop.
+        Ordinary failures are swallowed - badge-ownership detection is a best-effort
+        optimisation and must never break the mining loop. A Twitch-wide outage is
+        re-raised so the mining loop can back off instead of continuing against a dead API.
 
         Returns:
             Set of owned badge titles (empty if the request fails).
@@ -120,6 +121,8 @@ class InventoryService:
             current_user: JsonType = (response.get("data") or {}).get("currentUser") or {}
             badges: list[JsonType] = current_user.get("availableBadges") or []
             return {title for badge in badges if (title := badge.get("title"))}
+        except TwitchUnavailableError:
+            raise
         except Exception:
             logger.warning(
                 "Failed to fetch owned badges; badge-ownership check skipped this cycle",

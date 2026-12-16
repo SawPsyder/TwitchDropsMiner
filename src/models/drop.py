@@ -9,7 +9,7 @@ from dateutil.parser import isoparse
 
 from src.config.constants import MAX_EXTRA_MINUTES
 from src.config.operations import GQL_OPERATIONS
-from src.exceptions import GQLException
+from src.exceptions import GQLException, TwitchUnavailableError
 from src.i18n import _
 from src.models.benefit import Benefit
 
@@ -261,6 +261,8 @@ class BaseDrop:
                     {"input": {"dropInstanceID": self.claim_id}}
                 )
             )
+        except TwitchUnavailableError:
+            raise
         except GQLException:
             # regardless of the error, we have to assume
             # the claiming operation has potentially failed
