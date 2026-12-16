@@ -12,7 +12,6 @@ import logging
 from typing import TYPE_CHECKING
 
 from src.config import CALL, GQL_OPERATIONS, State
-from src.exceptions import TwitchUnavailableError
 from src.i18n import _
 from src.utils import task_wrapper
 
@@ -195,13 +194,6 @@ class MessageHandlerService:
         if msg_type not in ("drop-progress", "drop-claim"):
             return
 
-        try:
-            await self._process_drops_message(message, msg_type)
-        except TwitchUnavailableError as exc:
-            logger.warning("Drop handler paused because Twitch is unavailable: %s", exc)
-            self._twitch.change_state(State.INVENTORY_FETCH)
-
-    async def _process_drops_message(self, message: JsonType, msg_type: str) -> None:
         drop_id: str = message["data"]["drop_id"]
         drop: TimedDrop | None = self._twitch.get_drop(drop_id)
         watching_channel: Channel | None = self._twitch.watching_channel.get_with_default(None)
@@ -288,14 +280,8 @@ class MessageHandlerService:
             data: JsonType = message["data"]["notification"]
             if data["type"] == "user_drop_reward_reminder_notification":
                 self._twitch.change_state(State.INVENTORY_FETCH)
-                try:
-                    await self._twitch.gql_request(
-                        GQL_OPERATIONS["NotificationsDelete"].with_variables(
-                            {"input": {"id": data["id"]}}
-                        )
+                await self._twitch.gql_request(
+                    GQL_OPERATIONS["NotificationsDelete"].with_variables(
+                        {"input": {"id": data["id"]}}
                     )
-                except TwitchUnavailableError as exc:
-                    logger.warning(
-                        "Notification delete paused because Twitch is unavailable: %s", exc
-                    )
-                    self._twitch.change_state(State.INVENTORY_FETCH)
+                )

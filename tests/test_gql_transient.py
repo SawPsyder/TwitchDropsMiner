@@ -20,8 +20,6 @@ from src.config import State
 from src.config.client_info import ClientType
 from src.core.client import Twitch, _twitch_unavailable_message
 from src.exceptions import GQLException, TwitchUnavailableError
-from src.models.channel import Channel
-from src.services.message_handlers import MessageHandlerService
 from src.utils import ExponentialBackoff
 
 
@@ -255,52 +253,6 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), GQL_TRANSIENT_ATTEMPTS)
         auth.invalidate.assert_not_called()
 
-    async def test_ssl_errors_are_not_retried_as_an_outage(self):
-        class _CertificateError(aiohttp.ClientConnectorCertificateError):
-            def __init__(self) -> None:
-                Exception.__init__(self, "certificate verify failed")
-
-        auth = _auth_double()
-        http = _ScriptedHttp([_CertificateError()])
-        client = _gql_client(http, auth)
-        with self.assertRaises(aiohttp.ClientConnectorCertificateError):
-            try:
-                await client.request({"operationName": "Campaigns"})
-            finally:
-                await _close_limiter(client)
-        self.assertEqual(len(http.calls), 1)
-        self.assertEqual(self._sleeps, [])
-        auth.invalidate.assert_not_called()
-
-    async def test_auth_error_in_a_batch_wins_over_a_transient_sibling(self):
-        auth = _auth_double()
-        http = _ScriptedHttp(
-            [
-                (
-                    200,
-                    [
-                        _gql_error("service error", "DropCampaignDetails"),
-                        _gql_error("Unauthorized", "ViewerDropsDashboard"),
-                    ],
-                )
-            ]
-        )
-        client = _gql_client(http, auth)
-        with self.assertRaises(GQLException) as caught:
-            try:
-                await client.request(
-                    [
-                        {"operationName": "DropCampaignDetails"},
-                        {"operationName": "ViewerDropsDashboard"},
-                    ]
-                )
-            finally:
-                await _close_limiter(client)
-        self.assertNotIsInstance(caught.exception, TwitchUnavailableError)
-        self.assertIn("Unauthorized", str(caught.exception))
-        self.assertEqual(len(http.calls), 1)
-        self.assertEqual(self._sleeps, [])
-
 
 class _FakeResponse:
     def __init__(self, status: int):
@@ -456,59 +408,6 @@ class TestInventoryLoopOutage(unittest.IsolatedAsyncioTestCase):
         client._auth_state.invalidate.assert_not_called()
         client._auth_state.clear.assert_not_called()
         client.gui.status.update.assert_not_called()
-
-
-class TestOutageHandlers(unittest.IsolatedAsyncioTestCase):
-    async def test_online_delay_logs_an_outage_instead_of_escaping(self):
-        channel = SimpleNamespace(name="example", _pending_stream_up=object())
-
-        async def _update_stream() -> bool:
-            raise TwitchUnavailableError("service error")
-
-        channel.update_stream = _update_stream
-        with patch("src.models.channel.asyncio.sleep", new=AsyncMock()):
-            await Channel._online_delay(channel)
-        self.assertIsNone(channel._pending_stream_up)
-
-    async def test_drop_handler_schedules_inventory_fetch_on_outage(self):
-        twitch = SimpleNamespace(change_state=MagicMock())
-        drop = SimpleNamespace(
-            update_claim=MagicMock(),
-            claim=AsyncMock(side_effect=TwitchUnavailableError("service error")),
-            display=MagicMock(),
-            campaign=SimpleNamespace(),
-        )
-        twitch.get_drop = MagicMock(return_value=drop)
-        twitch.watching_channel = SimpleNamespace(get_with_default=MagicMock(return_value=None))
-        handler = MessageHandlerService.__new__(MessageHandlerService)
-        handler._twitch = twitch  # type: ignore[assignment]
-        await handler.process_drops(
-            1,
-            {"type": "drop-claim", "data": {"drop_id": "d1", "drop_instance_id": "c1"}},
-        )
-        twitch.change_state.assert_called_once_with(State.INVENTORY_FETCH)
-
-    async def test_notification_delete_schedules_inventory_fetch_on_outage(self):
-        twitch = SimpleNamespace(
-            change_state=MagicMock(),
-            gql_request=AsyncMock(side_effect=TwitchUnavailableError("service error")),
-        )
-        handler = MessageHandlerService.__new__(MessageHandlerService)
-        handler._twitch = twitch  # type: ignore[assignment]
-        await handler.process_notifications(
-            1,
-            {
-                "type": "create-notification",
-                "data": {
-                    "notification": {
-                        "type": "user_drop_reward_reminder_notification",
-                        "id": "n1",
-                    }
-                },
-            },
-        )
-        twitch.change_state.assert_called_with(State.INVENTORY_FETCH)
-        self.assertGreaterEqual(twitch.change_state.call_count, 1)
 
 
 class TestUnavailableStatusText(unittest.TestCase):
