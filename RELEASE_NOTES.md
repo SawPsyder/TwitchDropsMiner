@@ -1,3 +1,22 @@
+# Release Notes - v1.11.6
+
+Follow-up fixes to the Twitch API outage handling introduced in v1.11.5.
+
+### 🐛 Bug Fixes
+- **SSL certificate errors are fatal again**: a certificate error is no longer treated as a
+  temporary Twitch outage.
+- **Login errors take priority**: when a response mixes an outage error with an
+  authentication error, the miner handles it as an authentication error.
+- **Background checks and handlers survive outages**: background stream-up checks and the
+  websocket drop and notification handlers no longer fail during a Twitch outage. The drop
+  and notification handlers schedule an inventory refresh for when Twitch is back.
+- **Rate limits respected**: on HTTP 429, a Retry-After header is honoured, capped at
+  60 seconds. Invalid or sub-second values fall back to the normal backoff.
+- **Last retry rate-limited**: when the final retry hits a 429, its Retry-After hint
+  lengthens the outage wait, which is still capped at 10 minutes.
+- **Clearer log messages**: the "Inventory:" prefix is no longer doubled, and timeouts are
+  logged as "request timed out" together with the operation name.
+
 # Release Notes - v1.11.5
 
 A reliability fix: a temporary outage of Twitch's API no longer stops the miner or
