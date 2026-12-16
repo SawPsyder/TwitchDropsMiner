@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict, abc, deque
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import time
@@ -23,6 +24,7 @@ from src.config import (
 from src.exceptions import (
     ExitRequest,
     RequestException,
+    TwitchUnavailableError,
 )
 from src.i18n import _
 from src.library_sync import LibrarySyncService
@@ -38,6 +40,7 @@ from src.services.stream_selector import StreamSelector
 from src.services.watch_service import WatchService
 from src.utils import (
     AwaitableValue,
+    ExponentialBackoff,
 )
 from src.websocket import WebsocketPool
 
@@ -53,6 +56,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("TwitchDrops")
 gql_logger = logging.getLogger("TwitchDrops.gql")
+
+# Outer pause after a GQL call has already used its per-request retry budget.
+# Caps at 10 minutes; reset after any state step that completes.
+TWITCH_OUTAGE_BACKOFF_BASE = 2
+TWITCH_OUTAGE_BACKOFF_MAX = 10 * 60
+_TWITCH_UNAVAILABLE_TEMPLATE = "Twitch API unavailable, retrying in {seconds}s"
+
+
+def _twitch_unavailable_message(seconds: int) -> str:
+    """Status line for a GQL outage. English is the schema; other files fall back."""
+    template = _TWITCH_UNAVAILABLE_TEMPLATE
+    try:
+        candidate = _.t["gui"]["status"]["twitch_unavailable"]
+    except (KeyError, TypeError):
+        candidate = ""
+    if isinstance(candidate, str) and candidate.strip():
+        template = candidate
+    try:
+        return template.format(seconds=seconds)
+    except (KeyError, IndexError, ValueError):
+        return _TWITCH_UNAVAILABLE_TEMPLATE.format(seconds=seconds)
 
 
 class Twitch:
@@ -92,6 +116,12 @@ class Twitch:
         # how many times in a row CHANNEL_SWITCH has re-fetched the channel list
         # after finding nothing watchable; reset once we start watching again
         self._channel_refetch_attempts: int = 0
+        # grows while Twitch GQL is unreachable; reset after a successful state step
+        self._twitch_outage_backoff = ExponentialBackoff(
+            base=TWITCH_OUTAGE_BACKOFF_BASE,
+            maximum=TWITCH_OUTAGE_BACKOFF_MAX,
+            variance=0.2,
+        )
         # when True, CHANNELS_CLEANUP tears down every tracked channel (not just
         # the offline/unwanted ones); set by GAMES_UPDATE and by a CHANNEL_SWITCH
         # re-fetch, consumed and reset by CHANNELS_CLEANUP
@@ -251,26 +281,59 @@ class Twitch:
         await self._run_setup()
         self.change_state(State.INVENTORY_FETCH)
         while True:
-            if self._state is State.IDLE:
-                self.gui.status.update(_.t["gui"]["status"]["idle"])
-                self.stop_watching()
-                # clear the flag and wait until it's set again
-                self._state_change.clear()
-            elif self._state is State.INVENTORY_FETCH:
-                await self._state_inventory_fetch()
-            elif self._state is State.GAMES_UPDATE:
-                await self._state_games_update()
-            elif self._state is State.CHANNELS_CLEANUP:
-                await self._state_channels_cleanup()
-            elif self._state is State.CHANNELS_FETCH:
-                await self._state_channels_fetch()
-            elif self._state is State.CHANNEL_SWITCH:
-                await self._state_channel_switch()
-            elif self._state is State.EXIT:
-                self.gui.status.update(_.t["gui"]["status"]["exiting"])
-                # we've been requested to exit the application
-                break
+            try:
+                if self._state is State.IDLE:
+                    self.gui.status.update(_.t["gui"]["status"]["idle"])
+                    self.stop_watching()
+                    # clear the flag and wait until it's set again
+                    self._state_change.clear()
+                elif self._state is State.INVENTORY_FETCH:
+                    await self._state_inventory_fetch()
+                elif self._state is State.GAMES_UPDATE:
+                    await self._state_games_update()
+                elif self._state is State.CHANNELS_CLEANUP:
+                    await self._state_channels_cleanup()
+                elif self._state is State.CHANNELS_FETCH:
+                    await self._state_channels_fetch()
+                elif self._state is State.CHANNEL_SWITCH:
+                    await self._state_channel_switch()
+                elif self._state is State.EXIT:
+                    self.gui.status.update(_.t["gui"]["status"]["exiting"])
+                    # we've been requested to exit the application
+                    break
+            except TwitchUnavailableError as exc:
+                # Stay in the current state and try the same step again. Do not
+                # log out or drop cookies: Twitch is down, the session is not.
+                await self._wait_out_twitch_outage(exc)
+                continue
+            else:
+                self._twitch_outage_backoff.reset()
             await self._state_change.wait()
+
+    async def _wait_out_twitch_outage(self, exc: TwitchUnavailableError) -> None:
+        """Log, show status, and sleep with backoff until Twitch answers or we exit."""
+        delay = next(self._twitch_outage_backoff)
+        seconds = max(1, round(delay))
+        message = _twitch_unavailable_message(seconds)
+        logger.warning("%s (%s)", message, exc)
+        self.gui.status.update(message)
+        self.print(message)
+        if self._state is State.EXIT:
+            return
+        # The state-change event is usually still set from the transition that
+        # entered this step. Clear it so we only wake early for a *new* change
+        # (shutdown), then sleep out the backoff.
+        self._state_change.clear()
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        wake_task = asyncio.create_task(self._state_change.wait())
+        _done, pending = await asyncio.wait(
+            {sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _run_setup(self) -> None:
         """Initialise API clients, websocket, the watch loop and default topics."""

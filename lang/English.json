@@ -45,7 +45,8 @@
             "switching": "Switching the channel...",
             "fetching_inventory": "Fetching inventory...",
             "fetching_campaigns": "Fetching campaigns...",
-            "adding_campaigns": "Adding campaigns to inventory... {counter}"
+            "adding_campaigns": "Adding campaigns to inventory... {counter}",
+            "twitch_unavailable": "Twitch API unavailable, retrying in {seconds}s"
         },
         "tabs": {
             "main": "Main",

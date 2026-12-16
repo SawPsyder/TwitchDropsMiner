@@ -127,6 +127,7 @@ class HTTPClient:
         url: URL | str,
         *,
         invalidate_after: datetime | None = None,
+        retry_transient: bool = True,
         **kwargs,
     ) -> abc.AsyncIterator[aiohttp.ClientResponse]:
         """
@@ -140,6 +141,10 @@ class HTTPClient:
             Request URL
         invalidate_after : datetime | None, optional
             Datetime after which the request should not be retried
+        retry_transient : bool, optional
+            When False, HTTP 5xx and connection/timeout errors are returned or
+            re-raised on the first attempt so the caller can apply its own
+            bounded retry. Defaults to True (retry those failures here).
         **kwargs
             Additional arguments passed to aiohttp.ClientSession.request
 
@@ -185,7 +190,9 @@ class HTTPClient:
                 assert response is not None
                 logger.debug(f"Response: {response.status}: {response}")
 
-                if response.status < 500:
+                # 5xx stays in this loop unless the caller asked to handle it.
+                # 429 is below 500 and is yielded either way (GQL classifies it).
+                if response.status < 500 or not retry_transient:
                     # Pre-read the response to avoid getting errors outside the context manager
                     raw_response = await response.read()  # noqa: F841
                     yield response
@@ -196,6 +203,8 @@ class HTTPClient:
                 # SSL verification failures should not be retried
                 raise
             except (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError):
+                if not retry_transient:
+                    raise
                 # Connection problems, retry with backoff
                 if backoff.steps > 1:
                     # Don't show quick retries to the user
