@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections import abc
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -142,8 +143,10 @@ def _transport_reason(exc: BaseException) -> str:
 def _parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
     """Seconds to wait from a Retry-After header, capped at the per-request maximum.
 
-    Accepts delay-seconds or an HTTP-date. Missing, unparseable, negative, or
-    already-past values return None so the caller keeps its exponential backoff.
+    Accepts delay-seconds or an HTTP-date. Missing, unparseable, non-finite,
+    sub-second, negative, or already-past values return None so the caller
+    keeps its exponential backoff. ``asyncio.sleep(0)`` and ``sleep(nan)``
+    would otherwise either spin or raise.
     """
     if value is None:
         return None
@@ -155,7 +158,7 @@ def _parse_retry_after(value: str | None, *, now: datetime | None = None) -> flo
     except ValueError:
         pass
     else:
-        if seconds < 0:
+        if not math.isfinite(seconds) or seconds < 1:
             return None
         return min(seconds, float(GQL_TRANSIENT_BACKOFF_MAX))
     try:

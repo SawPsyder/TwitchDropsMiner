@@ -318,22 +318,33 @@ class Twitch:
         logger.warning("%s (%s)", message, exc)
         self.gui.status.update(message)
         self.print(message)
-        if self._state is State.EXIT:
-            return
         # The state-change event is usually still set from the transition that
-        # entered this step. Clear it so we only wake early for a *new* change
-        # (shutdown), then sleep out the backoff.
+        # entered this step. Clear it, then sleep out the backoff. A websocket
+        # handler can schedule INVENTORY_FETCH while Twitch is down; that must
+        # not shorten this wait. Only EXIT does.
         self._state_change.clear()
-        sleep_task = asyncio.create_task(asyncio.sleep(delay))
-        wake_task = asyncio.create_task(self._state_change.wait())
-        _done, pending = await asyncio.wait(
-            {sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-        for task in pending:
-            with suppress(asyncio.CancelledError):
-                await task
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + delay
+        # First sleep is the full backoff so logs and tests see that delay.
+        # A non-exit wake only waits out whatever time is left.
+        sleep_for = delay
+        while self._state is not State.EXIT:
+            if sleep_for <= 0:
+                return
+            sleep_task = asyncio.create_task(asyncio.sleep(sleep_for))
+            wake_task = asyncio.create_task(self._state_change.wait())
+            done, pending = await asyncio.wait(
+                {sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with suppress(asyncio.CancelledError):
+                    await task
+            if sleep_task in done and not sleep_task.cancelled():
+                return
+            self._state_change.clear()
+            sleep_for = deadline - loop.time()
 
     async def _run_setup(self) -> None:
         """Initialise API clients, websocket, the watch loop and default topics."""

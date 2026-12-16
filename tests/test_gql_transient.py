@@ -6,6 +6,7 @@ backing off until Twitch recovers, without logging out.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import unittest
 from contextlib import suppress
@@ -356,6 +357,31 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(self._sleeps[0], 0.8)
                 self.assertLessEqual(self._sleeps[0], 1.2)
 
+    async def test_subsecond_or_non_finite_retry_after_uses_backoff(self):
+        for headers in (
+            {"Retry-After": "0"},
+            {"Retry-After": "0.4"},
+            {"Retry-After": "nan"},
+            {"Retry-After": "inf"},
+        ):
+            with self.subTest(headers=headers):
+                http = _ScriptedHttp(
+                    [
+                        (429, {"error": "Too Many Requests"}, headers),
+                        (200, _ok_payload()),
+                    ]
+                )
+                self._sleeps.clear()
+                await self._run(http, _auth_double())
+                self.assertEqual(len(self._sleeps), 1)
+                self.assertGreaterEqual(self._sleeps[0], 0.8)
+                self.assertLessEqual(self._sleeps[0], 1.2)
+
+    async def test_retry_after_of_one_second_is_honoured(self):
+        step = (429, {"error": "Too Many Requests"}, {"Retry-After": "1"})
+        sleeps, _exc = await self._raise_on_429([step] * GQL_TRANSIENT_ATTEMPTS)
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0, 1.0])
+
     async def test_ssl_errors_are_not_retried_as_an_outage(self):
         class _CertificateError(aiohttp.ClientConnectorCertificateError):
             def __init__(self) -> None:
@@ -557,6 +583,48 @@ class TestInventoryLoopOutage(unittest.IsolatedAsyncioTestCase):
         client._auth_state.invalidate.assert_not_called()
         client._auth_state.clear.assert_not_called()
         client.gui.status.update.assert_not_called()
+
+
+class TestOutageWaitWake(unittest.IsolatedAsyncioTestCase):
+    async def test_inventory_fetch_does_not_shorten_the_outage_wait(self):
+        client = _loop_client()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def _hold_sleep(_delay: float) -> None:
+            started.set()
+            await release.wait()
+
+        with patch("src.core.client.asyncio.sleep", side_effect=_hold_sleep):
+            task = asyncio.create_task(
+                client._wait_out_twitch_outage(TwitchUnavailableError("Campaigns: service error"))
+            )
+            await started.wait()
+            client.change_state(State.INVENTORY_FETCH)
+            await real_sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            await task
+        self.assertEqual(client._state, State.INVENTORY_FETCH)
+
+    async def test_exit_ends_the_outage_wait(self):
+        client = _loop_client()
+        started = asyncio.Event()
+
+        async def _hold_sleep(_delay: float) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch("src.core.client.asyncio.sleep", side_effect=_hold_sleep):
+            task = asyncio.create_task(
+                client._wait_out_twitch_outage(TwitchUnavailableError("Campaigns: service error"))
+            )
+            await started.wait()
+            client.change_state(State.EXIT)
+            await task
+        self.assertTrue(task.done())
+        self.assertEqual(client._state, State.EXIT)
 
 
 class TestOutageHandlers(unittest.IsolatedAsyncioTestCase):
