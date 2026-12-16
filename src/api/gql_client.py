@@ -169,7 +169,8 @@ def _parse_retry_after(value: str | None, *, now: datetime | None = None) -> flo
         when = when.replace(tzinfo=UTC)
     current = now if now is not None else datetime.now(UTC)
     delay = (when - current).total_seconds()
-    if delay <= 0:
+    # Same floor as delay-seconds: under 1s is not a useful wait.
+    if not math.isfinite(delay) or delay < 1:
         return None
     return min(delay, float(GQL_TRANSIENT_BACKOFF_MAX))
 

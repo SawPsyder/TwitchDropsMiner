@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 
-from src.api.gql_client import GQL_TRANSIENT_ATTEMPTS, GQLClient
+from src.api.gql_client import GQL_TRANSIENT_ATTEMPTS, GQLClient, _parse_retry_after
 from src.api.http_client import HTTPClient
 from src.config import State
 from src.config.client_info import ClientType
@@ -323,6 +323,14 @@ class TestGqlTransientRetry(unittest.IsolatedAsyncioTestCase):
         for delay in sleeps:
             self.assertGreater(delay, 59)
             self.assertLessEqual(delay, 60)
+
+    def test_retry_after_http_date_under_one_second_is_rejected(self):
+        when = datetime(2026, 12, 16, 20, 0, 1, tzinfo=UTC)
+        header = format_datetime(when, usegmt=True)
+        self.assertIsNone(
+            _parse_retry_after(header, now=when - timedelta(milliseconds=300))
+        )
+        self.assertEqual(_parse_retry_after(header, now=when - timedelta(seconds=2)), 2.0)
 
     async def test_retry_after_http_date_sleeps_until_that_time(self):
         when = datetime.now(UTC) + timedelta(seconds=25)
